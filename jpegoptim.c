@@ -29,6 +29,10 @@
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #endif
+#ifdef WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <inttypes.h>
@@ -79,6 +83,11 @@
 #include <poll.h>
 #include <errno.h>
 #include <strings.h>
+#elif defined(WIN32)
+#define PARALLEL_PROCESSING 1
+#define MAX_WORKERS WIN32_MAX_WORKERS
+/* _stricmp() ignores case only for ASCII */
+#define strcasecmp lstrcmpiA
 #endif
 
 #define IN_BUF_SIZE (256 * 1024)
@@ -102,12 +111,16 @@ typedef struct my_error_mgr * my_error_ptr;
 
 #ifdef PARALLEL_PROCESSING
 struct worker {
-	pid_t pid;
+	int   pid;
+#ifdef WIN32
+	struct win32_worker win32;
+#else
 	int   read_pipe;
+#endif
 	char  *filename;
 	char  *target;
-	dev_t dev;
-	ino_t ino;
+	uint64_t dev;
+	uint64_t ino;
 };
 struct worker *workers;
 int worker_count = 0;
@@ -115,45 +128,56 @@ int worker_count = 0;
 int worker_mode = 0;	/* set in worker processes */
 
 
-int verbose_mode = 0;
-int quiet_mode = 0;
-int preserve_mtime = 0;
-int preserve_perms = 0;
-int overwrite_mode = 0;
-int retry_mode = 0;
-int totals_mode = 0;
-int stdin_mode = 0;
-int stdout_mode = 0;
-int noaction = 0;
-int quality = -1;
-int dest = 0;
-int force = 0;
-int save_extra = 0;
-int save_exif = 1;
-int save_iptc = 1;
-int save_com = 1;
-int save_icc = 1;
-int save_xmp = 1;
-int save_adobe = 0;
-int save_jfxx = 0;
-int save_jfif = 1;
-int save_mpf = 0;
-int save_iso21496 = 0;
-int strip_none = 0;
-int strip_ai = 0;
-double threshold = -1.0;
-int csv = 0;
-int auto_mode = 0;
-int all_normal = 0;
-int all_progressive = 0;
-int target_size = 0;
 #ifdef HAVE_ARITH_CODE
-int arith_mode = -1;
+#define ARITH_OPTION(X) X(int, arith_mode, -1)
+#else
+#define ARITH_OPTION(X)
 #endif
-int max_workers = 1;
-uint64_t max_pixels = 0;
-int nofix_mode = 0;
-int files_stdin = 0;
+
+/* Variables set by the command line options. New options need to be added
+   here, as this list is also used to pass the options to worker processes
+   on platforms without fork(). */
+#define OPTION_LIST(X) \
+	X(int, verbose_mode, 0) \
+	X(int, quiet_mode, 0) \
+	X(int, preserve_mtime, 0) \
+	X(int, preserve_perms, 0) \
+	X(int, overwrite_mode, 0) \
+	X(int, retry_mode, 0) \
+	X(int, totals_mode, 0) \
+	X(int, stdin_mode, 0) \
+	X(int, stdout_mode, 0) \
+	X(int, noaction, 0) \
+	X(int, quality, -1) \
+	X(int, dest, 0) \
+	X(int, force, 0) \
+	X(int, save_extra, 0) \
+	X(int, save_exif, 1) \
+	X(int, save_iptc, 1) \
+	X(int, save_com, 1) \
+	X(int, save_icc, 1) \
+	X(int, save_xmp, 1) \
+	X(int, save_adobe, 0) \
+	X(int, save_jfxx, 0) \
+	X(int, save_jfif, 1) \
+	X(int, save_mpf, 0) \
+	X(int, save_iso21496, 0) \
+	X(int, strip_none, 0) \
+	X(int, strip_ai, 0) \
+	X(double, threshold, -1.0) \
+	X(int, csv, 0) \
+	X(int, auto_mode, 0) \
+	X(int, all_normal, 0) \
+	X(int, all_progressive, 0) \
+	X(int, target_size, 0) \
+	ARITH_OPTION(X) \
+	X(int, max_workers, 1) \
+	X(uint64_t, max_pixels, 0) \
+	X(int, nofix_mode, 0) \
+	X(int, files_stdin, 0)
+
+#define DEFINE_OPTION(type, name, value) type name = value;
+OPTION_LIST(DEFINE_OPTION)
 FILE *files_from = NULL;
 
 int compress_err_count = 0;
@@ -1586,20 +1610,274 @@ check_target_size:
 
 
 #ifdef PARALLEL_PROCESSING
+
+struct worker_output {
+	int    state;
+	double rate;
+};
+
+
+int run_worker(FILE *p, const char *filename, const char *newname,
+	const char *tmpdir, struct stat *file_stat)
+{
+	double rate, saved;
+	int res;
+
+	res = optimize(p, filename, newname, tmpdir, file_stat, &rate, &saved,
+		auto_mode, all_normal, all_progressive);
+	/* the empty line tells the parent that we got this far */
+	if (res == 0)
+		fprintf(p, "\n\nSTATS\n%lf\n%lf\n", rate, saved);
+	else
+		fprintf(p, "\n\n");
+
+	return res;
+}
+
+
+void process_worker_output(FILE *log_fh, const struct worker *w,
+			struct worker_output *out, const char *buf)
+{
+	double val;
+
+	if (verbose_mode > 2)
+		fprintf(log_fh, "worker[%d] PIPE: %s", w->pid, buf);
+	if (out->state == 0) {
+		if (buf[0] == '\n')
+			out->state = 1;
+		else
+			fprintf(log_fh, "%s", buf);
+	}
+	else if (out->state == 1) {
+		if (!strncmp(buf, "STAT", 4))
+			out->state = 2;
+	}
+	else {
+		if (sscanf(buf, "%lf", &val) == 1) {
+			if (out->state == 2) {
+				out->rate = val;
+			}
+			else if (out->state == 3) {
+				average_count++;
+				average_rate += out->rate;
+				total_save += val;
+			}
+		}
+		out->state++;
+	}
+}
+
+
+void worker_done(FILE *log_fh, struct worker *w, const struct worker_output *out, int status)
+{
+	if (verbose_mode)
+		fprintf(log_fh, "worker[%d] [slot=%d] exited: %d\n",
+			w->pid, (int)(w - workers), status);
+	if (status == 1 && out->state > 0) {
+		decompress_err_count++;
+	} else if (status == 2 && out->state > 0) {
+		compress_err_count++;
+	} else if (status != 0) {
+		/* worker died via fatal(), got killed or other unexpected error,
+		   count it so program exit status reflects the failure... */
+		compress_err_count++;
+		warn("worker[%d] failed with status %d while processing: %s",
+			w->pid, status, w->filename);
+	} else if (out->state < 4) {
+		compress_err_count++;
+		warn("worker[%d] returned no results for: %s", w->pid, w->filename);
+	}
+
+	free(w->filename);
+	w->filename = NULL;
+	if (w->target)
+		free(w->target);
+	w->target = NULL;
+	w->pid = -1;
+	worker_count--;
+}
+
+
+/* Check if a running worker is already processing the same target file. Two
+   workers could otherwise both find that the target does not exist, or one
+   could read a file the other one is in the middle of overwriting (-P). */
+int target_in_use(const char *target, uint64_t dev, uint64_t ino)
+{
+	if (!target)
+		return 0;
+
+	for (int i = 0; i < MAX_WORKERS; i++) {
+		if (workers[i].pid < 0 || !workers[i].target)
+			continue;
+		/* ignore case, as a false match only causes an extra wait */
+		if (!strcasecmp(workers[i].target, target))
+			return 1;
+		/* -P writes to the original file, which can have other names (hard links) */
+		if (preserve_perms && !dest && workers[i].dev == dev && workers[i].ino == ino)
+			return 1;
+	}
+
+	return 0;
+}
+
+
+#ifdef WIN32
+
+struct worker_job {
+	char version[16];
+	size_t size;
+#define JOB_FIELD(type, name, value) type name;
+	OPTION_LIST(JOB_FIELD)
+	struct stat file_stat;
+	char filename[MAXPATHLEN + 1];
+	char newname[MAXPATHLEN + 1];
+	char tmpdir[MAXPATHLEN + 1];
+};
+
+
+void start_worker(struct worker *w, const char *filename, const char *newname,
+		const char *tmpdir, struct stat *file_stat)
+{
+	struct worker_job job;
+	unsigned long err;
+
+	memset(&job, 0, sizeof(job));
+	strncopy(job.version, VERSION, sizeof(job.version));
+	job.size = sizeof(job);
+#define JOB_SET(type, name, value) job.name = name;
+	OPTION_LIST(JOB_SET)
+	job.file_stat = *file_stat;
+	strncopy(job.filename, filename, sizeof(job.filename));
+	strncopy(job.newname, newname, sizeof(job.newname));
+	if (!noaction)
+		strncopy(job.tmpdir, tmpdir, sizeof(job.tmpdir));
+
+	if ((err = win32_start_worker(&w->win32, &job, sizeof(job))))
+		fatal("failed to start a worker process (error %lu)", err);
+	/* only used for messages, negative value would mark the slot as free */
+	w->pid = (int)(w->win32.pid & INT_MAX);
+}
+
+
+/* Entry point for worker processes */
+int worker_main(void)
+{
+	struct worker_job job;
+
+	worker_mode = 1;
+	set_filemode_binary(stdin);
+	set_filemode_binary(stdout);
+
+	/* Check that job is from the same version, as the program file could have
+	   been replaced (upgraded) while it was running... */
+	if (fread(&job, sizeof(job), 1, stdin) != 1 || job.size != sizeof(job) ||
+		strncmp(job.version, VERSION, sizeof(job.version)))
+		fatal("worker: invalid job");
+	job.filename[sizeof(job.filename) - 1] = 0;
+	job.newname[sizeof(job.newname) - 1] = 0;
+	job.tmpdir[sizeof(job.tmpdir) - 1] = 0;
+#define JOB_GET(type, name, value) name = job.name;
+	OPTION_LIST(JOB_GET)
+
+	return run_worker(stdout, job.filename, job.newname, job.tmpdir, &job.file_stat);
+}
+
+
+int wait_for_worker(FILE *log_fh)
+{
+	struct win32_worker *list[MAX_WORKERS];
+	struct worker *slots[MAX_WORKERS];
+	struct worker_output out = { 0, 0.0 };
+	struct worker *w;
+	unsigned long status = 0;
+	const char *p, *nl;
+	char buf[1024];
+	size_t left, len;
+	int count = 0;
+	int i, pid;
+
+	for (i = 0; i < MAX_WORKERS; i++) {
+		if (workers[i].pid < 0)
+			continue;
+		slots[count] = &workers[i];
+		list[count++] = &workers[i].win32;
+	}
+	if (count < 1)
+		return -1;
+
+	if ((i = win32_wait_worker(list, count, &status)) < 0)
+		fatal("failed to wait for worker processes");
+	w = slots[i];
+	pid = w->pid;
+
+	p = w->win32.out;
+	left = w->win32.out_len;
+	while (left > 0) {
+		nl = memchr(p, '\n', left);
+		len = (nl ? (size_t)(nl - p) + 1 : left);
+		if (len >= sizeof(buf))
+			len = sizeof(buf) - 1;
+		memcpy(buf, p, len);
+		buf[len] = 0;
+		process_worker_output(log_fh, w, &out, buf);
+		p += len;
+		left -= len;
+	}
+	free(w->win32.out);
+	w->win32.out = NULL;
+
+	worker_done(log_fh, w, &out, (int)status);
+
+	return pid;
+}
+
+#else
+
+void start_worker(struct worker *w, const char *filename, const char *newname,
+		const char *tmpdir, struct stat *file_stat)
+{
+	int pipe_fd[2];
+	pid_t pid;
+
+	if (pipe(pipe_fd) < 0)
+		fatal("failed to open pipe");
+	/* flush any buffered output so child process does not
+	   inherit it (and print it again when exiting) ... */
+	fflush(NULL);
+	pid = fork();
+	if (pid < 0)
+		fatal("fork() failed");
+	if (pid == 0) {
+		/* Child process starts here... */
+		FILE *p;
+
+		worker_mode = 1;
+		if (files_from)
+			fclose(files_from);
+		close(pipe_fd[0]);
+		if (!(p = fdopen(pipe_fd[1],"w")))
+			fatal("worker: fdopen failed");
+		exit(run_worker(p, filename, newname, tmpdir, file_stat));
+	}
+
+	/* Parent continues here... */
+	close(pipe_fd[1]);
+	w->pid = pid;
+	w->read_pipe = pipe_fd[0];
+}
+
+
 int wait_for_worker(FILE *log_fh)
 {
 	FILE *p;
 	struct worker *w;
+	struct worker_output out = { 0, 0.0 };
 	struct pollfd pfds[MAX_WORKERS];
 	int pfd_slot[MAX_WORKERS];
 	char buf[1024];
 	int wstatus;
-	pid_t pid;
-	int nfds, i, j, e;
-	int state = 0;
-	double val;
-	double rate = 0.0;
-	double saved = 0.0;
+	int pid;
+	int nfds, i, j;
 
 
 	/* Wait for activity on worker pipes. Pipe must be drained before
@@ -1646,95 +1924,23 @@ int wait_for_worker(FILE *log_fh)
 
 	p = fdopen(w->read_pipe, "r");
 	if (!p) fatal("fdopen failed()");
-	while (fgets(buf, sizeof(buf), p)) {
-		if (verbose_mode > 2)
-			fprintf(log_fh, "worker[%d] PIPE: %s", pid, buf);
-		if (state == 0 && buf[0] == '\n') {
-			state=1;
-			continue;
-		}
-		if (state == 1 && !strncmp(buf, "STAT", 4)) {
-			state=2;
-			continue;
-		}
-		if (state >= 2) {
-			if (sscanf(buf, "%lf", &val) == 1) {
-				if (state == 2) {
-					rate = val;
-				}
-				else if (state == 3) {
-					saved = val;
-					average_count++;
-					average_rate += rate;
-					total_save += saved;
-				}
-			}
-			state++;
-			continue;
-		}
-		if (state == 0)
-			fprintf(log_fh, "%s", buf);
-	}
+	while (fgets(buf, sizeof(buf), p))
+		process_worker_output(log_fh, w, &out, buf);
 	fclose(p);
+	w->read_pipe = -1;
 
 	if (waitpid(pid, &wstatus, 0) < 0)
 		fatal("waitpid() failed for worker[%d]", pid);
-
-	if (WIFEXITED(wstatus)) {
-		e = WEXITSTATUS(wstatus);
-		if (verbose_mode)
-			fprintf(log_fh, "worker[%d] [slot=%d] exited: %d\n",
-				pid, j, e);
-		if (e == 1) {
-			decompress_err_count++;
-		} else if (e == 2) {
-			compress_err_count++;
-		} else if (e != 0) {
-			/* worker died via fatal() or other unexpected error,
-			   count it so program exit status reflects the failure... */
-			compress_err_count++;
-			warn("worker[%d] failed with status: %d", pid, e);
-		}
-	} else {
+	if (!WIFEXITED(wstatus))
 		fatal("worker[%d] killed while processing: %s", pid, w->filename);
-	}
 
-	free(w->filename);
-	w->filename = NULL;
-	if (w->target)
-		free(w->target);
-	w->target = NULL;
-	w->pid = -1;
-	w->read_pipe = -1;
-	worker_count --;
+	worker_done(log_fh, w, &out, WEXITSTATUS(wstatus));
 
 	return pid;
 }
 
-
-/* Check if a running worker is already processing the same target file. Two
-   workers could otherwise both find that the target does not exist, or one
-   could read a file the other one is in the middle of overwriting (-P). */
-int target_in_use(const char *target, const struct stat *file_stat)
-{
-	if (!target)
-		return 0;
-
-	for (int i = 0; i < MAX_WORKERS; i++) {
-		if (workers[i].pid < 0 || !workers[i].target)
-			continue;
-		/* ignore case, as a false match only causes an extra wait */
-		if (!strcasecmp(workers[i].target, target))
-			return 1;
-		/* -P writes to the original file, which can have other names (hard links) */
-		if (preserve_perms && !dest && workers[i].dev == file_stat->st_dev &&
-			workers[i].ino == file_stat->st_ino)
-			return 1;
-	}
-
-	return 0;
-}
-#endif
+#endif /* WIN32 */
+#endif /* PARALLEL_PROCESSING */
 
 
 #ifndef BUILD_FOR_OSS_FUZZ // Libfuzzer provides its own fuzzer
@@ -1752,8 +1958,7 @@ int main(int argc, char **argv)
 	FILE *log_fh;
 #ifdef PARALLEL_PROCESSING
 	struct worker *w;
-	int pipe_fd[2];
-	pid_t pid;
+	int pid;
 
 
 	/* Allocate table to keep track of child processes... */
@@ -1761,13 +1966,17 @@ int main(int argc, char **argv)
 		fatal("not enough memory");
 	for (int i = 0; i < MAX_WORKERS; i++) {
 		workers[i].pid = -1;
-		workers[i].read_pipe = -1;
 	}
 #endif
 
 	umask(077);
 	signal(SIGINT,own_signal_handler);
 	signal(SIGTERM,own_signal_handler);
+
+#ifdef WIN32
+	if (argc == 2 && !strcmp(argv[1], WIN32_WORKER_ARG))
+		return worker_main();
+#endif
 
 	/* Parse command line parameters */
 	parse_arguments(argc, argv, dest_path, sizeof(dest_path));
@@ -1873,14 +2082,21 @@ int main(int argc, char **argv)
 		if (max_workers > 1) {
 			/* Multi process mode, run up to max_workers processes simultaneously... */
 			char *target = NULL;
+			uint64_t dev = file_stat.st_dev;
+			uint64_t ino = file_stat.st_ino;
 
 			if (!noaction) {
-				if (!dest)
-					target = realpath(filename, NULL);
+				/* on Windows this also works for new files, and removes trailing dots */
+				target = realpath((dest ? newname : filename), NULL);
 				if (!target && !(target = strdup(newname)))
 					fatal("not enough memory");
 			}
-			while (worker_count >= max_workers || target_in_use(target, &file_stat)) {
+#ifdef WIN32
+			/* stat() does not set st_ino on Windows */
+			if (preserve_perms && !dest)
+				win32_file_id(filename, &dev, &ino);
+#endif
+			while (worker_count >= max_workers || target_in_use(target, dev, ino)) {
 				// wait for a worker to exit...
 				wait_for_worker(log_fh);
 			}
@@ -1891,57 +2107,25 @@ int main(int argc, char **argv)
 					free(target);
 				continue;
 			}
-			if (pipe(pipe_fd) < 0)
-				fatal("failed to open pipe");
-			/* flush any buffered output so child process does not
-			   inherit it (and print it again when exiting) ... */
-			fflush(NULL);
-			pid = fork();
-			if (pid < 0)
-				fatal("fork() failed");
-			if (pid == 0) {
-				/* Child process starts here... */
-				worker_mode = 1;
-				if (files_from)
-					fclose(files_from);
-				close(pipe_fd[0]);
-				FILE *p;
 
-				if (!(p = fdopen(pipe_fd[1],"w")))
-					fatal("worker: fdopen failed");
-
-				res = optimize(p, filename, newname, tmpdir, &file_stat, &rate, &saved,
-					auto_mode, all_normal, all_progressive);
-				if (res == 0)
-					fprintf(p, "\n\nSTATS\n%lf\n%lf\n", rate, saved);
-				exit(res);
-			} else {
-				/* Parent continues here... */
-				int j;
-
-				close(pipe_fd[1]);
-
-				w = NULL;
-				for (j = 0; j < MAX_WORKERS; j++) {
-					if (workers[j].pid < 0) {
-						w = &workers[j];
-						break;
-					}
+			w = NULL;
+			for (int i = 0; i < MAX_WORKERS; i++) {
+				if (workers[i].pid < 0) {
+					w = &workers[i];
+					break;
 				}
-				if (!w)
-					fatal("no space to start a new worker (%d)", worker_count);
-				w->pid = pid;
-				w->read_pipe = pipe_fd[0];
-				if (!(w->filename = strdup(filename)))
-					fatal("not enough memory");
-				w->target = target;
-				w->dev = file_stat.st_dev;
-				w->ino = file_stat.st_ino;
-				worker_count++;
-				if (verbose_mode > 0)
-					fprintf(log_fh, "worker[%d] [slot=%d] started\n", pid, j);;
 			}
-
+			if (!w)
+				fatal("no space to start a new worker (%d)", worker_count);
+			start_worker(w, filename, newname, tmpdir, &file_stat);
+			if (!(w->filename = strdup(filename)))
+				fatal("not enough memory");
+			w->target = target;
+			w->dev = dev;
+			w->ino = ino;
+			worker_count++;
+			if (verbose_mode > 0)
+				fprintf(log_fh, "worker[%d] [slot=%d] started\n", w->pid, (int)(w - workers));
 		} else
 #endif
 		{

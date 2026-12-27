@@ -26,6 +26,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -343,7 +344,63 @@ class JpegoptimTests(unittest.TestCase):
             shutil.copyfile(source, path)
         return paths
 
-    @unittest.skipUnless(hasattr(os, 'fork'), '--workers not supported on this platform')
+    def test_workers(self):
+        """test that parallel mode gives same results as single process mode"""
+        # names that would break if passed through a command line
+        names = ['a b.jpg', '-m1.jpg', "it's & %PATH% ^ !x!.jpg", '\u00e4\u65e5\u672c.jpg']
+        names += [f'{i}.jpg' for i in range(8)]
+        for options in ([], ['-m50', '-s'], ['--all-progressive', '--strip-exif'],
+                        ['-S20%', '-T5'], ['-m50', '-P'], ['--csv'], ['-n']):
+            results = []
+            for workers in (1, 4):
+                paths = self.make_files('tmp/workers', names)
+                res = self.run_workers(['-t'] + options + paths, workers)
+                self.assertEqual(0, res.returncode)
+                self.assertEqual('', res.stderr)
+                # no leftover temporary or backup files
+                self.assertEqual(sorted(names), sorted(os.listdir('tmp/workers')))
+                data = []
+                for path in paths:
+                    with open(path, 'rb') as f:
+                        data.append(f.read())
+                results.append((sorted(res.stdout.splitlines()), data))
+            self.assertEqual(results[0], results[1])
+
+    def test_workers_files_from(self):
+        """test parallel mode with a file list"""
+        paths = self.make_files('tmp/workers_list', [f'{i}.jpg' for i in range(6)])
+        with open('tmp/workers_list.txt', 'w', encoding='utf-8') as f:
+            f.write('\n'.join(paths) + '\n')
+        res = self.run_workers(['-f', '--files-from=tmp/workers_list.txt'], 3)
+        self.assertEqual(0, res.returncode)
+        self.assertEqual(6, res.stdout.count(' optimized.'))
+
+    def test_workers_errors(self):
+        """test that errors from workers are reported"""
+        paths = self.make_files('tmp/workers_err', ['1.jpg', '2.jpg', '3.jpg'])
+        with open(paths[1], 'wb') as f:
+            f.write(b'not a jpeg')
+        res = self.run_workers(['-f'] + paths, 3)
+        self.assertEqual(1, res.returncode)
+        self.assertEqual(2, res.stdout.count(' optimized.'))
+        self.assertEqual(1, res.stdout.count('[ERROR'))
+
+    def test_workers_large_output(self):
+        """test that worker does not hang if its output does not fit in the pipe"""
+        with open('jpegoptim_test2.jpg', 'rb') as f:
+            data = f.read()
+        data = data[:2] + jpeg_segment(0xFE, b'x') * 20000 + data[2:]
+        paths = self.make_files('tmp/workers_out', ['1.jpg', '2.jpg', '3.jpg'])
+        for path in paths:
+            with open(path, 'wb') as f:
+                f.write(data)
+        res = self.run_workers(['-vvv', '-f', '-n'] + paths, 2)
+        self.assertEqual(0, res.returncode)
+        # worker output is also echoed with "worker[pid] PIPE:" prefix
+        output = [line for line in res.stdout.splitlines() if ' PIPE: ' not in line]
+        self.assertEqual(3, sum(line.endswith(' optimized.') for line in output))
+        self.assertGreater(len(res.stdout), 3 * 65536)
+
     def test_workers_same_target(self):
         """test that workers do not overwrite each other's output"""
         first = self.make_files('tmp/workers_a', ['x.jpg'], 'jpegoptim_test1.jpg')
@@ -359,6 +416,16 @@ class JpegoptimTests(unittest.TestCase):
             with open('tmp/workers_dest/x.jpg', 'rb') as f:
                 outputs.append(f.read())
         self.assertEqual(outputs[0], outputs[1])
+
+        if sys.platform == 'win32':
+            # same name on a case insensitive file system
+            first = self.make_files('tmp/workers_a', ['\u00e4.jpg'], 'jpegoptim_test1.jpg')
+            second = self.make_files('tmp/workers_b', ['\u00c4.jpg'])
+            shutil.rmtree('tmp/workers_dest', ignore_errors=True)
+            os.makedirs('tmp/workers_dest')
+            res = self.run_workers(['-f', '-d', 'tmp/workers_dest'] + first + second, 4)
+            self.assertEqual(1, res.returncode)
+            self.assertIn('target file already exists', res.stdout)
 
         # same file given more than once, also through a hard link
         for options in ([], ['-P']):
@@ -410,6 +477,8 @@ class JpegoptimTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
+    # file names may not be printable in the console code page
+    sys.stdout.reconfigure(errors='backslashreplace')
     unittest.main()
 
 # eof :-)

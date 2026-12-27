@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 
+#include <stdint.h>
 #include <process.h>
 #include <errno.h>
 #include <io.h> /* _findfirst and _findnext set errno iff they return -1 */
@@ -59,6 +60,27 @@ typedef unsigned int mode_t;
 #define HOST_TYPE "Win32"
 #endif
 #endif
+
+
+/* limited by WaitForMultipleObjects() */
+#define WIN32_MAX_WORKERS 64
+
+/* internal use only: start as a worker and read the job from stdin */
+#define WIN32_WORKER_ARG "--internal-worker"
+
+struct win32_worker {
+	void *process;
+	void *pipe;
+	unsigned long pid;
+	char *out;
+	size_t out_len;
+	size_t out_size;
+};
+
+/* win32_compat.c */
+void win32_file_id(const char *name, uint64_t *dev, uint64_t *ino);
+unsigned long win32_start_worker(struct win32_worker *w, const void *job, size_t job_size);
+int win32_wait_worker(struct win32_worker **list, int count, unsigned long *status);
 
 
 #ifdef	__cplusplus

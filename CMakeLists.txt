@@ -94,6 +94,9 @@ set(SOURCE_FILES
     misc.c
     stripai.c
     )
+if(WIN32)
+    list(APPEND SOURCE_FILES win32_compat.c)
+endif()
 source_group("Source Files" FILES ${SOURCE_FILES})
 
 # Target

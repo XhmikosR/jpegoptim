@@ -353,7 +353,7 @@ if(USE_MOZJPEG)
     endif()
 
     if (BUILD_FUZZERS)
-        set(MOZJPEG_EXTENDED_CMAKE_FLAGS -DCMAKE_C_FLAGS="")
+        set(MOZJPEG_EXTENDED_CMAKE_FLAGS "-DCMAKE_C_FLAGS=${ORIG_C_FLAGS}")
     else()
         set(MOZJPEG_EXTENDED_CMAKE_FLAGS "")
     endif()
